@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Builds a .deb for Ubuntu/Debian: PyInstaller onefile binary (bundles the
 # no-torch Python stack, onnxruntime, and tkinter) + a minimal DEBIAN control
-# tree. Depends: libportaudio2 — sounddevice locates it via
-# ctypes.util.find_library() at runtime, which only checks the system
-# ldconfig cache (not PyInstaller's bundle dir), so it must be a real
-# installed package, not just bundled into the onefile archive.
+# tree. Depends: libportaudio2 and libasound2 — deliberately NOT bundled
+# (packaging/music-assassin-live.spec says why: a bundled libasound breaks
+# against a newer release's ALSA plugins). Build on the oldest Ubuntu the
+# package must support (24.04) so the binary's glibc floor stays low.
 # Bundles every model whose upstream license permits redistribution
-# (gtcrn, dpdfnet, dpdfnet_hr, dtln — see models/README.md) into
+# (gtcrn, dpdfnet, dpdfnet_hr, dtln, stemgen — see models/README.md) into
 # /usr/share/music-assassin-live/models, which assassin_live/paths.py checks
 # as a system-wide fallback — so the default model works immediately after
 # install, with zero manual steps. speechdenoiser is excluded: its upstream
@@ -22,14 +22,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 PKG=music-assassin-live
-VENV="$ROOT/.venv"
+VENV="${VENV:-$ROOT/.venv}"
 # Overridable so the scratch tree can live on local disk. Building on a
 # network mount fails in ways that look nothing like a packaging bug: objcopy
 # cannot rewrite ELF sections in place there ("Operation not supported"), and
 # PyInstaller's --add-data refuses any source path containing a colon, which
 # a gvfs/sftp mount point has. The finished .deb still lands in dist/.
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
-DIST_DIR="$ROOT/dist"
+DIST_DIR="${DIST_DIR:-$ROOT/dist}"
 STAGE="$BUILD_DIR/deb-root"
 MAINTAINER="${DEB_MAINTAINER:-A-Ahmad-02 <a.ahmad.mab@gmail.com>}"
 MODEL_SOURCE_DIR="${1:-${MUSIC_ASSASSIN_MODELS:-$HOME/.local/share/music-assassin/models}}"
@@ -102,21 +102,25 @@ echo "==> running PyInstaller"
 # absolute path the venv was created at, so they stop working the moment the
 # checkout is reached by another path (a network mount, a moved directory).
 # python -m has no shebang to go stale.
-"$VENV/bin/python" -m PyInstaller --name "$PKG" \
-    --onefile \
-    --collect-all onnxruntime \
-    --hidden-import tkinter \
-    --add-data "$ROOT/assassin_live/ui/assets/icon.png:." \
-    --add-data "$ROOT/assassin_live/ui/assets/icon_32.png:." \
-    --add-data "$ROOT/assassin_live/ui/assets/icon_48.png:." \
-    --add-data "$ROOT/assassin_live/ui/assets/icon_64.png:." \
-    --paths "$ROOT" \
+# The spec (packaging/music-assassin-live.spec) carries the same options the
+# old command line did, plus the one thing a flag cannot do: keep the build
+# machine's libasound/libportaudio/libjack out of the bundle so the app uses
+# the target's own, which match its ALSA plugins (see the spec's header).
+MA_ROOT="$ROOT" "$VENV/bin/python" -m PyInstaller \
     -y \
     --distpath "$BUILD_DIR/pyinstaller/dist" \
     --workpath "$BUILD_DIR/pyinstaller/work" \
-    --specpath "$BUILD_DIR/pyinstaller" \
-    "$ROOT/scripts/run_assassin_live.py" > "$BUILD_DIR/pyinstaller.log" 2>&1 \
+    "$ROOT/packaging/music-assassin-live.spec" > "$BUILD_DIR/pyinstaller.log" 2>&1 \
     || { tail -60 "$BUILD_DIR/pyinstaller.log"; exit 1; }
+
+# Refuse to ship a bundle that carries its own audio libs: that is the 26.04
+# "No input device matching 'default'" crash, and nothing else would notice.
+if "$VENV/bin/python" -m PyInstaller.utils.cliutils.archive_viewer -l -r \
+        "$BUILD_DIR/pyinstaller/dist/$PKG" 2>/dev/null \
+        | grep -E 'lib(asound|portaudio|jack)\.so'; then
+    echo "error: the bundle contains libasound/libportaudio/libjack (listed above); it would break on a different Ubuntu release than the build machine" >&2
+    exit 1
+fi
 
 install -m 755 "$BUILD_DIR/pyinstaller/dist/$PKG" "$STAGE/usr/bin/$PKG"
 install -m 644 "$ROOT/packaging/$PKG.desktop" "$STAGE/usr/share/applications/$PKG.desktop"
@@ -174,15 +178,15 @@ Version: $VERSION
 Section: sound
 Priority: optional
 Architecture: $ARCH
-Depends: libportaudio2
+Depends: libportaudio2, libasound2t64 | libasound2
 Recommends: pipewire, wireplumber
 Maintainer: $MAINTAINER
 Description: System-wide realtime music removal for Linux
  One toggle strips background music from everything the device plays,
  before it reaches the speaker. Uses PipeWire trap-sink routing plus an
- ONNX speech-enhancement model (onnxruntime, no torch).
+ ONNX models (onnxruntime, no torch).
  .
- Ships with the openly-licensed models (gtcrn, dpdfnet, dpdfnet_hr, dtln —
+ Ships with the openly-licensed models (gtcrn, dpdfnet, dpdfnet_hr, dtln, stemgen —
  see /usr/share/doc/music-assassin-live/model-licenses) preinstalled and
  ready to use. speechdenoiser is excluded (unresolved upstream license);
  add it yourself in ~/.local/share/music-assassin/models/ if wanted.
